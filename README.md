@@ -16,12 +16,13 @@ Run these commands in PowerShell from the repository root. The commands regenera
 6. `python src/part_a.py`
 7. `python src/part_b.py`
 8. `python src/part_c.py`
+9. `python src/part_d.py`
 
 The final line of step 5 is:
 
 `generated: subscribers=2415 recharges_raw=13055 tickets=150 policy_files=5`
 
-Step 6 creates `data/clean/subscribers.csv`, `data/clean/recharges.csv`, `data/clean/plans.csv`, and `data/tataplay.db`. Step 7 creates `outputs/churn_model.joblib` and `outputs/test_scores.csv`. Step 8 creates `outputs/segments.csv` and `outputs/retention_priority.csv` and prints Part C's validation report.
+Step 6 creates `data/clean/subscribers.csv`, `data/clean/recharges.csv`, `data/clean/plans.csv`, and `data/tataplay.db`. Step 7 creates `outputs/churn_model.joblib` and `outputs/test_scores.csv`. Step 8 creates `outputs/segments.csv` and `outputs/retention_priority.csv`. Step 9 creates all Part D ticket, RAG, and Retention Copilot outputs.
 
 ## Part A
 
@@ -349,8 +350,123 @@ Run `python src/part_c.py` after Parts A and B. The final JSON must show `"all_a
 
 ## Part D
 
-To be implemented: ticket classification and extraction, policy-grounded retrieval, and retention briefs.
+### Reliable LLM client
+
+`llm_client.py` sends the model name `openai/gpt-4o-mini`, messages, temperature, and maximum tokens with `Authorization: Bearer ...` and `Content-Type: application/json` headers. In the default offline mode it calls `mock_llm.post(mock_llm.URL, ...)`; only status 429 is retried, up to three times, with delays of `0.05 × 2**n` seconds. Statuses 400, 401, and 404 raise an error immediately. A `length` finish reason is retained and warned about while the function still returns only the response text.
+
+Set `LLM_MODE=live`, `LLM_URL`, and `LLM_API_KEY` environment variables to use `requests.post` against a real endpoint. The key is read only from the environment and is never stored in code or the repository; no live call is made by this project.
+
+Each demonstration begins with `mock_llm.reset()`.
+
+| demonstration | observed result |
+| --- | --- |
+| Direct request with no Authorization header | 401 |
+| Direct request to a wrong URL | 404 |
+| Request with `max_tokens=3` | `finish_reason = "length"` |
+| “What is my name?” without history | `I do not know your name.` |
+| Same question with the earlier Asha turn and assistant reply in message history | `Your name is Asha.` |
+| 30 simple successful client calls after reset | 3 recovered 429 responses and 33 total calls to `post` |
+
+### Ticket classification with LangChain prompts
+
+The classifier uses `ChatPromptTemplate.from_messages`, the pipe composition `prompt | call_prompt_value | StrOutputParser()`, and a plain Python function that converts `.to_messages()` output into the role/content dictionaries consumed by `call_llm`. The four unreadable `...` tickets are excluded, leaving 146 readable tickets. The few-shot prompt uses all 13 supplied examples as exact `Ticket: <text>` then `Label: <label>` pairs.
+
+| system prompt | valid allowed-label outputs | correct | accuracy | recovered rate limits |
+| --- | ---: | ---: | ---: | ---: |
+| Weak: `TICKET CLASSIFIER. Classify the ticket.` | 0 / 146 | 0 | 0.00% | 18 |
+| Strong zero-shot | 146 / 146 | 123 | 84.25% | 18 |
+| Strong few-shot | 146 / 146 | 142 | 97.26% | 18 |
+
+`outputs/ticket_classification.csv` contains `ticket_id`, `true_category`, `zero_shot`, and `few_shot`.
+
+The four remaining few-shot errors are T0041, T0094, T0110, and T0136. Each contains two intents, such as recharge plus plan change, cancellation plus signal failure, or a cancellation phrase embedded in a signal ticket. A production classifier could return a multi-label intent set or route ambiguous multi-intent messages to a follow-up question. It could also train on deliberately mixed-intent examples and use a confidence threshold for human review.
+
+Chain-of-thought prompting can be worthwhile for multi-step policy interpretation or difficult ambiguity where an intermediate rationale materially improves correctness. It is not needed for this constrained four-label routing task because the desired answer is one short label and few-shot examples already resolve most ambiguity at lower token cost.
+
+### Validated ticket extraction
+
+`TicketRecord` is a Pydantic model with optional `subscriber_id`, category constrained to `billing`, `signal`, `plan_change`, `cancellation`, or `other`, urgency constrained from 1 to 5, and boolean `wants_refund`. Pydantic converts string urgency `"3"` to integer `3`; urgency `9` raises a `less_than_equal` error on `urgency`; category `"refund"` raises a `literal_error` on `category`.
+
+The extraction prompt starts with `TICKET EXTRACTOR`, supplies `PydanticOutputParser` format instructions through a prompt partial, and passes the ticket text alone as the original human message. On an output-parser exception, the bad reply is appended as an assistant message and the retry user message begins `VALIDATION ERROR:`. After two retries, unresolved tickets are marked `manual_review` and the batch continues.
+
+| extraction outcome | count |
+| --- | ---: |
+| Valid on first attempt | 118 |
+| Valid after one retry | 28 |
+| Manual review after retries | 4 |
+| First-attempt failures | 32 |
+| First-attempt non-JSON replies | 16 (12 chatty prose, 4 unreadable tickets) |
+| First-attempt schema failures: urgency 7 | 6 |
+| First-attempt schema failures: category outside list | 10 |
+| Recovered rate limits | 23 |
+| Valid records with `wants_refund=true` | 31 |
+| Valid records with null `subscriber_id` | 75 |
+
+`outputs/ticket_extractions.jsonl` has one JSON object per source ticket with `ticket_id`, `status`, `attempts`, and a validated record or `null`. In production, a `manual_review` ticket would enter the support queue with its raw text and parser error for a human to resolve; it would never be silently discarded or turned into an unsupported structured record.
+
+### Retrieval-augmented policy assistant
+
+`chunk_text(text, size=400, overlap=60)` advances in 340-character steps and omits overlap-only tail chunks. The implementation uses an in-memory `chromadb.Client()` collection with cosine distance and Chroma's `ONNXMiniLM_L6_V2` embedding function. This allowed alternative avoids PyTorch while still using the required all-MiniLM-L6-v2 model; similarities below are `1 - cosine_distance`.
+
+| policy file | chunks at size 400 / overlap 60 |
+| --- | ---: |
+| cancellation_policy.txt | 2 |
+| plan_change_policy.txt | 3 |
+| recharge_and_refund_policy.txt | 3 |
+| retention_offers_policy.txt | 3 |
+| technical_support_policy.txt | 2 |
+| **Total** | **13** |
+
+On the 16 policy-evaluation questions, all 12 answerable questions retrieve the expected policy file in the top three and also at rank one. Answerable top-one similarities range from 0.334 to 0.637 (mean 0.514). The four unanswerable top-one similarities are 0.069, -0.047, 0.295, and 0.304. The keyword baseline, using non-stopword word overlap and alphabetical tie-breaking, gets 9 of 12 answerable top-one files correct.
+
+Meaning-based retrieval beats keyword matching because it connects paraphrases such as “top-up” and “money deducted” to the policy's recharge and refund language even when words differ. Keyword matching can overvalue generic words shared by several policies. The closest unanswerable question is “Is international roaming available on the mobile app?” at similarity 0.304, because its app-related wording overlaps operational support language even though no policy answers roaming.
+
+The rejection threshold is 0.319, the midpoint between the lowest answerable similarity (0.334) and highest unanswerable similarity (0.304). The margin is only about 0.030, so this is a thin calibration boundary and an embedding-version change could flip a borderline result; the reported threshold and results are not hiding that risk.
+
+For a similarity at or above threshold, the model receives a `POLICY ASSISTANT` system instruction requiring use of only the supplied context and a user message containing the top three source-labelled chunks in the required `CONTEXT:` / `QUESTION:` layout. Below threshold, it returns exactly `I don't have enough information to answer that.` without calling the model.
+
+| RAG evaluation | result |
+| --- | ---: |
+| Grounded answerable responses containing the expected fact | 12 / 12 |
+| Unanswerable responses using the exact fallback | 4 / 4 |
+| Distinct ungrounded answers across all 16 questions | 1 |
+
+The ungrounded prompt returns the same confident invented answer for every question. `outputs/rag_eval.csv` contains the question, expected file, top retrieval source and similarity, top-three hit, grounded answer, and ungrounded answer.
+
+With smaller 200-character chunks and 30-character overlap, the collection has 25 chunks. The expected fact occurs in a top-three retrieved chunk for 11 of 12 answerable questions, and only 8 of 12 grounded answers contain the expected fact. Smaller chunks can split required qualifiers and answers across boundaries, so the top three may omit the complete supporting sentence or lose enough context for a reliable grounded response.
+
+### Retention Copilot
+
+`copilot.py` builds each brief from the Part A SQLite database, Part B's persisted churn model and score file, Part C segments and priority list, and the top three retrieved policy chunks. `features.py` is shared by Part B and the Copilot: it supplies the six-month successful and failed recharge counts and recency as of 2026-03-31. SQLite `NULL` values are converted to `NaN` before re-scoring so the trained imputer treats them correctly.
+
+For each of the 15 priority subscribers, the saved pipeline's re-scored probability matches `test_scores.csv` to four decimal places. The response is validated as a `RetentionBrief` Pydantic object, checked against the supplied subscriber ID and risk band, and required to cite a real policy file. All 15 briefs are valid and consistent, and all cite `retention_offers_policy.txt`.
+
+| metric | result |
+| --- | ---: |
+| Valid briefs | 15 / 15 |
+| High risk | 14 |
+| Medium risk | 1 |
+| Low risk | 0 |
+| Auto-renew setup call and grace extension | 4 |
+| Loyalty discount of 15 percent | 4 |
+| Free add-on pack for 2 months | 6 |
+| No retention offer applies | 1 |
+
+The exact counts can move when a score lies on the 0.40 High-risk cutoff, but every brief follows the same verifiable policy rule.
+
+| risk-band rule | verified recommended action |
+| --- | --- |
+| High and at least 3 failed recharges | Auto-renew setup call and 7-day grace extension. |
+| Otherwise High and tenure at least 12 months | Loyalty discount of 15 percent on the next three recharges. |
+| Otherwise High | Free add-on pack for 2 months. |
+| Medium or Low | No retention offer applies. |
+
+`outputs/retention_briefs.jsonl` contains the facts and validated brief for every priority subscriber.
+
+### How to check Part D acceptance criteria
+
+Run `python src/part_d.py` after Parts A–C. The final JSON must show `"all_acceptance_checks_pass": true`; it checks client behavior, exact classifier and extraction checkpoints, RAG coverage and fallbacks, and the 15 validated policy-consistent retention briefs.
 
 ## Limitations and Next Steps
 
-The source data is synthetic and represents a fixed historical snapshot. In a production system, schema validation, data-quality alerts, incremental loads, access controls, and monitoring would be added before model deployment. Missing-value handling remains intentionally absent from Part A and must be learned from training data in Part B.
+The source data is synthetic and represents a fixed historical snapshot rather than live subscriber behaviour. The churn and spend models use a single historical window, so seasonality and changing product economics are not represented. The language model is a deterministic offline mock, not a production model evaluated for multilingual coverage, hallucination, safety, or latency. The revenue-at-risk priority list is built from test subscribers whose outcomes are already known, so it illustrates the workflow but is not a forward-looking field evaluation. The retrieval rejection threshold has only a thin similarity margin and needs monitoring, calibration, and human-review routing in a production deployment. A production system would also require schema contracts, data-quality alerts, incremental loads, access controls, offer-governance approvals, and drift monitoring.

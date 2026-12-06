@@ -8,6 +8,7 @@ test split is touched once for final evaluation and score-file creation.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import joblib
@@ -23,8 +24,13 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from features import build_feature_table
+
+
 CLEAN_DIR = ROOT / "data" / "clean"
 OUTPUT_DIR = ROOT / "outputs"
 SNAPSHOT_DATE = pd.Timestamp("2026-03-31")
@@ -50,38 +56,6 @@ TARGET = "churned"
 MISSED_CHURN_COST = 1200
 NEEDLESS_OFFER_COST = 300
 THRESHOLDS = np.arange(0.10, 0.91, 0.05).round(2)
-
-
-def build_modelling_table(subscribers: pd.DataFrame, recharges: pd.DataFrame) -> pd.DataFrame:
-    """Add six-month recharge counts and recency, preserving no-recharge recency as missing."""
-    recharges = recharges.copy()
-    recharges["recharge_date"] = pd.to_datetime(recharges["recharge_date"], format="%Y-%m-%d")
-    six_months = recharges.loc[
-        recharges["recharge_date"].between(pd.Timestamp("2025-10-01"), SNAPSHOT_DATE)
-    ].copy()
-
-    counts = (
-        six_months.assign(
-            successful=(six_months["status"] == "success").astype(int),
-            failed=(six_months["status"] == "failed").astype(int),
-        )
-        .groupby("subscriber_id", as_index=False)
-        .agg(n_success_6m=("successful", "sum"), n_failed_6m=("failed", "sum"))
-    )
-    last_success = (
-        six_months.loc[six_months["status"] == "success"]
-        .groupby("subscriber_id", as_index=False)["recharge_date"]
-        .max()
-        .rename(columns={"recharge_date": "last_successful_recharge"})
-    )
-    table = subscribers.merge(counts, on="subscriber_id", how="left").merge(
-        last_success, on="subscriber_id", how="left"
-    )
-    # These are structural zeros, not imputation: a subscriber without any
-    # recharge row made zero successful and zero failed attempts in the period.
-    table[["n_success_6m", "n_failed_6m"]] = table[["n_success_6m", "n_failed_6m"]].fillna(0).astype(int)
-    table["recency_days"] = (SNAPSHOT_DATE - table["last_successful_recharge"]).dt.days
-    return table.drop(columns="last_successful_recharge")
 
 
 def make_preprocessor(numeric: list[str], categorical: list[str]) -> ColumnTransformer:
@@ -150,7 +124,7 @@ def as_json(value):
 def main() -> None:
     subscribers = pd.read_csv(CLEAN_DIR / "subscribers.csv")
     recharges = pd.read_csv(CLEAN_DIR / "recharges.csv")
-    table = build_modelling_table(subscribers, recharges)
+    table = build_feature_table(subscribers, recharges)
     if int(table["recency_days"].isna().sum()) != 76:
         raise ValueError("Expected 76 subscribers with no successful-recharge recency")
 
