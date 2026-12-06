@@ -79,6 +79,7 @@ No missing value is filled in Part A. Imputation is deliberately deferred to the
 The cleaned subscriber table has 2,400 rows. City counts are Mumbai 524, Delhi 436, Chennai 391, Bengaluru 386, Hyderabad 262, Pune 245, and Kolkata 156. `auto_renew` is No for 1,355 subscribers and Yes for 1,045. There are 104 missing ages and 114 missing payment modes. There are 514 churned subscribers, a 21.42% churn rate.
 
 The cleaned recharge table has 12,985 rows: 11,442 success, 1,422 failed, and 121 pending. Successful recharge amounts total INR 6,457,573.
+The cleaned recharge table has 12,985 rows: 364 amounts rebuilt, 11,442 success, 1,422 failed, and 121 pending. Successful recharge amounts total INR 6,457,573.
 
 ### SQLite queries
 
