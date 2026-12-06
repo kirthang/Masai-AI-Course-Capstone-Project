@@ -14,12 +14,13 @@ Run these commands in PowerShell from the repository root. The commands regenera
 4. `python -m pip install -r requirements.txt`
 5. `python generate_data.py`
 6. `python src/part_a.py`
+7. `python src/part_b.py`
 
 The final line of step 5 is:
 
 `generated: subscribers=2415 recharges_raw=13055 tickets=150 policy_files=5`
 
-Step 6 creates `data/clean/subscribers.csv`, `data/clean/recharges.csv`, `data/clean/plans.csv`, and `data/tataplay.db`. It also executes the four statements in `sql/queries.sql` and prints a structured validation report. The script was tested with Python 3.12.7, pandas 3.1.1, and numpy 2.4.6; Part A's count and SQL checkpoints match exactly.
+Step 6 creates `data/clean/subscribers.csv`, `data/clean/recharges.csv`, `data/clean/plans.csv`, and `data/tataplay.db`. Step 7 creates `outputs/churn_model.joblib` and `outputs/test_scores.csv` and prints Part B's validation report.
 
 ## Part A
 
@@ -144,7 +145,129 @@ The second command must print the tables `plans`, `recharges`, and `subscribers`
 
 ## Part B
 
-To be implemented: leakage-safe churn modelling and cost-aware threshold selection.
+### Problem framing
+
+| Question | Answer |
+| --- | --- |
+| Decision driven | Decide which subscribers receive a proactive retention alert and offer before the April 2026 cancellation decision. |
+| Who acts | The retention desk prioritises high-risk subscribers for outreach instead of treating every subscriber alike. |
+| Target column | `churned` |
+| Target type | Binary category: 1 is churned and 0 is stayed. |
+| Cost of error | Missing a churner costs INR 1,200; offering a subscriber who stays costs INR 300. |
+
+There are 514 churners out of 2,400 subscribers (21.42%).
+
+### Modelling table, split, and leakage
+
+The modelling table adds three recharge features as of 2026-03-31: `n_success_6m`, `n_failed_6m`, and `recency_days` since the last successful recharge. Subscribers with no recharge rows have zero counts; recency is missing for 76 subscribers. The 12 numeric features are `tenure_months`, `age`, `add_on_count`, `monthly_recharge_inr`, `hours_watched_per_week`, `hd_hours_per_week`, `sports_hours_per_week`, `channels_watched`, `support_calls_90d`, `n_success_6m`, `n_failed_6m`, and `recency_days`. The four categorical features are `city`, `plan_id`, `payment_mode`, and `auto_renew`.
+
+| split | rows | churners | purpose |
+| --- | ---: | ---: | --- |
+| Train | 1,440 | 308 | Fit preprocessing and candidate models. |
+| Validation | 480 | 103 | Select hyperparameters and alert threshold. |
+| Test | 480 | 103 | Evaluate the fixed selected approach once. |
+
+The 20% stratified test split is created first, then the remaining rows are split 75%/25% into train and validation, both with `random_state=42`. The test set is used only for final evaluation after all modelling and threshold choices are complete.
+
+`closure_request_logged` and `next_cycle_recharge_inr` are known only after the prediction time and are excluded from every deployable model. The leakage experiment below treats `closure_request_logged` as categorical and `next_cycle_recharge_inr` as numeric, with its blanks handled by the same in-pipeline median imputer.
+
+| validation RandomForestClassifier(100, random_state=42) | accuracy | churn-class F1 |
+| --- | ---: | ---: |
+| With leakage columns | 0.983 | 0.961 |
+| Without leakage columns | 0.823 | 0.514 |
+
+The leaky fields contain a leaving action or next-cycle outcome that is unavailable to the retention desk when it needs to act. Their high score is hindsight rather than a model that can operate in production.
+
+### Leakage-safe preprocessing
+
+Every model is a `Pipeline` containing one `ColumnTransformer`. Numeric features receive `SimpleImputer(strategy="median")` then `StandardScaler`; categorical features receive `SimpleImputer(strategy="most_frequent")` then `OneHotEncoder(handle_unknown="ignore")`. The transformer is fitted on training rows only.
+
+| check | result |
+| --- | ---: |
+| Output columns after transform | 31 |
+| Learned median age | 38.0 |
+| Learned scaler mean for `tenure_months` | 22.65 |
+| Full-data mean for `tenure_months` | 22.46 |
+| Missing values after train transformation | 0 |
+
+The means differ because the scaler only sees the randomly selected training rows, while the full-data mean includes validation and test rows that must remain isolated.
+
+### Baseline, simple models, and overfitting
+
+| validation model | training accuracy | validation accuracy | precision | recall | churn F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Majority baseline: always stays | — | 0.785 | 0.000 | 0.000 | 0.000 |
+| Logistic regression (`max_iter=1000`) | — | 0.833 | 0.646 | 0.495 | 0.560 |
+| Unrestricted decision tree | 1.000 | 0.750 | 0.429 | 0.495 | 0.459 |
+| Default random forest (100 trees) | 1.000 | 0.823 | 0.625 | 0.437 | 0.514 |
+
+| max_depth | training accuracy | validation churn F1 |
+| ---: | ---: | ---: |
+| 1 | 0.815 | 0.434 |
+| 2 | 0.832 | 0.413 |
+| 3 | 0.839 | 0.408 |
+| 4 | 0.844 | 0.422 |
+| 5 | 0.863 | 0.529 |
+| 6 | 0.883 | 0.545 |
+| 7 | 0.908 | 0.488 |
+| 8 | 0.924 | 0.489 |
+| 9 | 0.944 | 0.468 |
+| 10 | 0.957 | 0.440 |
+
+The growing gap between training accuracy and validation F1 after depth 6 shows overfitting. A greedy tree repeatedly optimises local training splits and can memorize noise instead of generalising.
+
+### Cross-validation tuning
+
+Both searches use `StratifiedKFold(n_splits=5, shuffle=True, random_state=42)` and optimise F1 on training rows only.
+
+| model | grid | combinations | model fits | best parameters | mean CV F1 | CV F1 standard deviation |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| Logistic regression | `C ∈ {0.01, 0.1, 1, 10, 100}` | 5 | 25 | `C=100` | 0.507 | 0.035 |
+| Random forest | `n_estimators ∈ {50,100,150}`, `max_depth ∈ {3,4,5,6,8}`, `max_features ∈ {3,4,5}` | 45 | 225 | `n_estimators=100`, `max_depth=8`, `max_features=5` | 0.439 | 0.061 |
+
+Logistic regression is more consistent across folds because its F1 standard deviation is lower (0.035 compared with 0.061). This matters because the desk needs an intervention programme that does not vary strongly with the sampled training subscribers.
+
+### Cost-based threshold and final test evaluation
+
+Validation probabilities are evaluated at every threshold from 0.10 to 0.90 in increments of 0.05. Cost is `1,200 × false negatives + 300 × false positives`, and each model uses its own cheapest validation threshold.
+
+| model | selected validation threshold | validation cost (INR) |
+| --- | ---: | ---: |
+| Tuned logistic regression | 0.20 | 56,400 |
+| Tuned random forest | 0.30 | 53,100 |
+
+| policy or test model | TN | FP | FN | TP | precision | recall | F1 | total cost (INR) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| No action | — | 0 | 103 | 0 | — | 0.000 | 0.000 | 123,600 |
+| Offer everybody | 0 | 377 | 0 | 103 | 0.215 | 1.000 | 0.354 | 113,100 |
+| Tuned logistic regression at 0.20 | 275 | 102 | 17 | 86 | 0.457 | 0.835 | 0.591 | 51,000 |
+| Tuned random forest at 0.30 | 310 | 67 | 29 | 74 | 0.525 | 0.718 | 0.607 | 54,900 |
+
+The random forest was selected using the lower validation cost, INR 53,100 versus INR 56,400, before test evaluation. Its test cost is INR 54,900, or 44.4% of the no-action cost, with recall 0.718 and F1 0.607. Logistic regression is easier to explain and happens to cost less on this one test split, but selecting it after seeing test results would leak test information. The retention desk receives the forest's ranked feature explanations to support action.
+
+### Explainability, persistence, and scores
+
+| random-forest feature name | importance | business reading |
+| --- | ---: | --- |
+| `numeric__support_calls_90d` | 0.196 | Recent support contact is the strongest warning signal. |
+| `numeric__recency_days` | 0.091 | Longer time since successful recharge raises risk. |
+| `numeric__tenure_months` | 0.082 | Tenure contributes materially to retention risk. |
+| `numeric__n_success_6m` | 0.079 | Successful recharge history distinguishes engagement patterns. |
+| `numeric__hd_hours_per_week` | 0.067 | HD viewing provides useful usage context. |
+
+| logistic-regression feature | coefficient | business reading |
+| --- | ---: | --- |
+| `numeric__support_calls_90d` | +1.075 | More support calls raise predicted churn odds. |
+| `numeric__tenure_months` | −0.511 | Longer tenure lowers predicted churn odds. |
+| `numeric__n_failed_6m` | +0.211 | Failed recharges indicate payment friction and higher risk. |
+
+The selected pipeline is saved to `outputs/churn_model.joblib` with its 0.30 deployment threshold and feature list. Reloading it reproduces original test probabilities and thresholded predictions exactly. `outputs/test_scores.csv` has 480 rows and the columns `subscriber_id`, `churn_probability`, and `churned`.
+
+The isolation order is **split into train, validation, and test → fit preprocessing and models on train only → choose hyperparameters by train-only cross-validation → select threshold on validation → evaluate the fixed selected model once on test**. No imputer, scaler, encoder, hyperparameter search, or threshold search saw test rows.
+
+### How to check Part B acceptance criteria
+
+Run `python src/part_b.py` after Part A. The final JSON must show `"all_acceptance_checks_pass": true`; it checks that transformed training data has no missing values, the score file has 480 rows and required columns, reloading reproduces predictions, leakage fields are excluded, and the selected model clears the test cost, recall, and F1 bars.
 
 ## Part C
 
